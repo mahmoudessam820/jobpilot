@@ -1,6 +1,9 @@
 from django.contrib.auth import get_user_model
 from django.db import transaction
+
 from rest_framework.authtoken.models import Token
+
+from apps.candidates.services import create_onboarding_records
 
 User = get_user_model()
 
@@ -8,9 +11,10 @@ User = get_user_model()
 # Keep user and token creation in a single transaction.
 @transaction.atomic
 def register_user(email, password):
-    """Create the user and issue the first token"""
+    """Create the user, issue the first token, and create onboarding records."""
     user = User.objects.create_user(email, password)
     token = Token.objects.create(user=user)
+    create_onboarding_records(user)
     return user, token
 
 
