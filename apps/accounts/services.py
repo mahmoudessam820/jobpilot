@@ -3,7 +3,7 @@ from django.db import transaction
 
 from rest_framework.authtoken.models import Token
 
-from apps.candidates.services import create_onboarding_records 
+from apps.candidates.services import create_onboarding_records
 
 User = get_user_model()
 
