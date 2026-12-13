@@ -98,6 +98,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 REST_FRAMEWORK = {
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "EXCEPTION_HANDLER": "config.exceptions.ratelimit_exception_handler",  # Custom exception handler for rate limiting
     "PAGE_SIZE": 20,
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",  # Auth-1: API clients
@@ -117,10 +118,25 @@ SPECTACULAR_SETTINGS = {
     "SCHEMA_PATH_PREFIX": "/api/",
 }
 
+
+# DJANGO RATELIMIT SETTINGS
+# LocMem is per-process: acceptable for dev and single-process MVP deploys.
+# Production with multiple processes must switch to a shared cache (Redis)
+# when the Redis decision lands; recorded as an operational note.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "jobpilot-ratelimit",
+    }
+}
+RATELIMIT_ENABLE = True
+RATELIMIT_USE_CACHE = "default"
+
+
 # Logging configuration
 LOGGING = {
     "version": 1,
-    "disable_existing_loggers": False,      
+    "disable_existing_loggers": False,
     "formatters": {
         "simple": {
             "format": "{asctime} {levelname:<8} {message}",
@@ -143,4 +159,3 @@ LOGGING = {
         },
     },
 }
-
