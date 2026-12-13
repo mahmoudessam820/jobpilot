@@ -16,7 +16,7 @@ class CandidateProfile(models.Model):
     first_name = models.CharField(max_length=100, blank=True, null=True)
     last_name = models.CharField(max_length=100, blank=True, null=True)
     headline = models.CharField(max_length=255, blank=True, null=True)
-    summary = models.TextField(blank=True, null=True)
+    summary = models.TextField(max_length=255, blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -47,3 +47,41 @@ class JobPreference(models.Model):
 
     def __str__(self):
         return f"Preferences of {self.candidate_profile.user.email}"
+
+
+class Skill(models.Model):
+    """Shared skill catalogue."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=100, unique=True)
+    category = models.CharField(max_length=100, blank=True, null=True)
+
+    class Meta:
+        db_table = "skills"
+
+    def __str__(self):
+        return self.name
+
+
+class CandidateSkill(models.Model):
+    """A candidate's association with a shared skill"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate_profile = models.ForeignKey(
+        CandidateProfile, on_delete=models.CASCADE, related_name="skills"
+    )
+    skill = models.ForeignKey(Skill, on_delete=models.CASCADE, related_name="candidate_links")
+    proficiency_level = models.CharField(max_length=50, blank=True, null=True)
+    years_of_experience = models.IntegerField(blank=True, null=True)
+
+    class Meta:
+        db_table = "candidate_skills"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("candidate_profile", "skill"),
+                name="uq_candidate_skills_profile_skill",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.candidate_profile.user.email}: {self.skill.name}"
