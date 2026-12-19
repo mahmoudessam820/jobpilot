@@ -11,4 +11,5 @@ urlpatterns = [
     path(
         "skills/<uuid:pk>", views.CandidateSkillDetailView.as_view(), name="candidate-skill-detail"
     ),
+    path("preferences/", views.PreferencesView.as_view(), name="preferences"),
 ]
