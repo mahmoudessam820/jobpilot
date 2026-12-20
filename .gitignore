@@ -24,6 +24,9 @@ media/
 .coverage
 htmlcov/
 
+# Private candidate documents (never commit)
+private_media/
+
 # IDE / OS
 .idea/
 .vscode/
