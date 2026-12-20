@@ -133,6 +133,11 @@ RATELIMIT_ENABLE = True
 RATELIMIT_USE_CACHE = "default"
 
 
+# Private file storage
+PRIVATE_MEDIA_ROOT = Path(os.environ.get("PRIVATE_MEDIA_ROOT", str(BASE_DIR / "private_media")))
+RESUME_UPLOAD_MAX_BYTES = int(os.environ.get("RESUME_UPLOAD_MAX_BYTES", str(5 * 1024 * 1024)))
+
+
 # Logging configuration
 LOGGING = {
     "version": 1,
