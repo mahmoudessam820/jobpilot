@@ -1,5 +1,6 @@
 import logging
 
+from django.db import IntegrityError
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 
@@ -12,19 +13,20 @@ from drf_spectacular.utils import (
 )
 
 from rest_framework import generics, status
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ValidationError, APIException
 from rest_framework.filters import SearchFilter
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.candidates.models import CandidateProfile, CandidateSkill, Skill
+from apps.candidates.models import CandidateProfile, CandidateSkill, Skill, JobPreference
 from apps.candidates.serializers import (
     CandidateProfileSerializer,
     CandidateSkillCreateSerializer,
     CandidateSkillSerializer,
     CandidateSkillUpdateSerializer,
     SkillSerializer,
+    JobPreferenceSerializer,
 )
 from shared.permissions import IsOwner
 
@@ -311,3 +313,135 @@ class CandidateSkillDetailView(generics.RetrieveUpdateDestroyAPIView):
             self.request.user.pk,
         )
         instance.delete()
+
+
+class PreferencesView(APIView):
+    """Singleton access to the authenticated candidate's job preferences.
+
+    Resolved from the authenticated user; no identifier accepted, so there is
+    nothing to swap. PUT is an alias of PATCH (no implicit nulling).
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get_object(self):
+        profile = get_object_or_404(CandidateProfile, user=self.request.user)
+        return get_object_or_404(JobPreference, candidate_profile=profile)
+
+    @extend_schema(
+        operation_id="preferences_retrieve",
+        responses={
+            200: JobPreferenceSerializer,
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(description="No CandidateProfile, or no JobPreference yet."),
+            500: OpenApiResponse(description="Unexpected server error."),
+        },
+        description=(
+            "Retrieve the authenticated candidate's job preferences. "
+            "Resolved from `request.user`; the URL carries no identifier."
+        ),
+    )
+    def get(self, request):
+        logger.info("Fetching preferences for user: %s", request.user.email)
+        try:
+            prefs = self.get_object()
+            data = JobPreferenceSerializer(prefs).data
+        except Http404:
+            logger.warning("Preferences not found for user: %s", request.user.email)
+            raise
+        except Exception:
+            logger.exception("Failed to fetch preferences for user: %s", request.user.email)
+            return Response(
+                {"detail": "Unable to fetch preferences. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info("Preferences fetched for user: %s", request.user.email)
+        return Response(data)
+
+    @extend_schema(
+        operation_id="preferences_partial_update",
+        # partial=True is a runtime instance flag — the class-level serializer
+        # would otherwise mark every field `required: true`.
+        request=JobPreferenceSerializer(partial=True),
+        responses={
+            200: JobPreferenceSerializer,
+            400: OpenApiResponse(
+                description="Validation error, or update conflicts with existing data."
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(description="No CandidateProfile, or no JobPreference yet."),
+            500: OpenApiResponse(description="Unexpected server error."),
+        },
+    )
+    def patch(self, request):
+        logger.info("Preferences update requested for user: %s", request.user.email)
+
+        try:
+            prefs = self.get_object()
+        except Http404:
+            logger.warning(
+                "Preferences not found before update for user: %s",
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load preferences before update for user: %s",
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to update preferences. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        serializer = JobPreferenceSerializer(prefs, data=request.data, partial=True)
+        # Validation errors propagate as 400s.
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            serializer.save()
+        except APIException:
+            logger.warning("Preferences update rejected for user: %s", request.user.email)
+            raise
+        except IntegrityError:
+            logger.warning(
+                "Preferences update conflict (IntegrityError) for user: %s",
+                request.user.email,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "Preferences update conflicts with existing data."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception:
+            logger.exception(
+                "Unexpected error updating preferences for user: %s",
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to update preferences. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info("Preferences updated for user: %s", request.user.email)
+        return Response(serializer.data)
+
+    @extend_schema(
+        operation_id="preferences_put",
+        # PUT is implemented as an alias for PATCH; declare the same
+        # partial body so the schema matches what the endpoint accepts.
+        request=JobPreferenceSerializer(partial=True),
+        responses={
+            200: JobPreferenceSerializer,
+            400: OpenApiResponse(
+                description="Validation error, or update conflicts with existing data."
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(description="No CandidateProfile, or no JobPreference yet."),
+            500: OpenApiResponse(description="Unexpected server error."),
+        },
+        description=("Alias of PATCH — accepts partial payloads; omitted fields are not nulled."),
+    )
+    def put(self, request):
+        return self.patch(request)
