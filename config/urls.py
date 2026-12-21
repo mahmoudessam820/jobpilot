@@ -16,4 +16,6 @@ urlpatterns = [
     path("api/auth/", include("apps.accounts.urls")),
     # Candidates
     path("api/candidates/", include("apps.candidates.urls", namespace="candidates")),
+    # Resumes
+    path("api/resumes/", include("apps.resumes.urls")),
 ]
