@@ -1,8 +1,11 @@
 """Resume request/response validation."""
 
+import uuid
+from typing import Optional
+
 from rest_framework import serializers
 
-from apps.resumes.models import Resume, ResumeVersion
+from apps.resumes.models import Resume, ResumeVersion, ResumeExtraction
 
 
 class ResumeVersionSerializer(serializers.ModelSerializer):
@@ -29,9 +32,28 @@ class ResumeSerializer(serializers.ModelSerializer):
         fields = ("id", "current_version_id", "versions", "created_at", "updated_at")
         read_only_fields = fields
 
-    def get_current_version_id(self, obj):
+    def get_current_version_id(self, obj) -> Optional[uuid.UUID]:
         return obj.current_version_id  # None-safe FK id attribute
 
 
 class ResumeUploadSerializer(serializers.Serializer):
     file = serializers.FileField()
+
+
+class ResumeExtractionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ResumeExtraction
+        fields = (
+            "id",
+            "resume_version",
+            "attempt_number",
+            "status",
+            "parser_name",
+            "parser_version",
+            "error_message",
+            "extracted_data",
+            "started_at",
+            "completed_at",
+            "created_at",
+        )
+        read_only_fields = fields

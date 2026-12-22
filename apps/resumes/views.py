@@ -3,7 +3,7 @@ import logging
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, OpenApiResponse
 
 from rest_framework import status
 from rest_framework.exceptions import APIException
@@ -12,10 +12,11 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.resumes.models import Resume
+from apps.resumes.models import Resume, ResumeVersion
 from apps.candidates.models import CandidateProfile
 from apps.resumes import services
 from apps.resumes.serializers import (
+    ResumeExtractionSerializer,
     ResumeSerializer,
     ResumeUploadSerializer,
     ResumeVersionSerializer,
@@ -34,7 +35,15 @@ class ResumeView(APIView):
         profile = get_object_or_404(CandidateProfile, user=self.request.user)
         return get_object_or_404(Resume, candidate_profile=profile)
 
-    @extend_schema(responses={200: ResumeSerializer})
+    @extend_schema(
+        operation_id="resume_retrieve",
+        responses={
+            200: ResumeSerializer,
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(description="No CandidateProfile, or no master resume yet."),
+            500: OpenApiResponse(description="Resume could not be loaded or serialized."),
+        },
+    )
     def get(self, request):
         logger.info("Fetching master resume for user: %s", request.user.email)
         try:
@@ -79,7 +88,22 @@ class ResumeUploadView(APIView):
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser]
 
-    @extend_schema(request=ResumeUploadSerializer, responses={201: ResumeVersionSerializer})
+    @extend_schema(
+        operation_id="resume_upload",
+        request=ResumeUploadSerializer,  # rendered as multipart/form-data
+        responses={
+            201: ResumeVersionSerializer,
+            400: OpenApiResponse(
+                description=(
+                    "Validation error (missing/invalid file), or UploadValidationError "
+                    'with body `{"file": ["<reason>"]}`.'
+                )
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(description="No CandidateProfile for this user."),
+            500: OpenApiResponse(description="Upload failed unexpectedly."),
+        },
+    )
     def post(self, request):
         logger.info("Resume upload requested by user: %s", request.user.email)
 
@@ -149,3 +173,208 @@ class ResumeUploadView(APIView):
             ResumeVersionSerializer(version).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class ResumeVersionExtractView(APIView):
+    """Run a new extraction attempt against one of the candidate's versions."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get_version(self):
+        return get_object_or_404(
+            ResumeVersion,
+            pk=self.kwargs["pk"],
+            resume__candidate_profile__user=self.request.user,
+        )
+
+    @extend_schema(
+        operation_id="resume_version_extract",
+        # No request body — the target is entirely identified by the URL `pk`.
+        # Without this, a POST on an APIView gives drf-spectacular nothing to
+        # infer from and the docs are ambiguous about whether a body is expected.
+        request=None,
+        responses={
+            201: OpenApiResponse(
+                response=ResumeExtractionSerializer,
+                description=(
+                    "An extraction attempt was recorded. Note: 201 means the "
+                    "attempt exists, NOT that extraction succeeded — inspect "
+                    "`status` on the returned object. Parser-level failures "
+                    "are persisted as FAILED attempts and still return 201."
+                ),
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(
+                description=(
+                    "Version not found — either the pk does not exist, or it "
+                    "belongs to another candidate. The two cases are "
+                    "intentionally indistinguishable (owner-scoped lookup)."
+                )
+            ),
+            500: OpenApiResponse(
+                description=(
+                    "The attempt could not be recorded (infrastructure error: "
+                    "transaction/creation failure, or the version could not be "
+                    "loaded)."
+                )
+            ),
+        },
+    )
+    def post(self, request, pk):
+        logger.info(
+            "Extraction requested: version_pk=%s user=%s",
+            pk,
+            request.user.email,
+        )
+
+        try:
+            version = self.get_version()
+        except Http404:
+            # Owner-scoped lookup: a 404 here is either a non-existent pk or
+            # a version owned by someone else — both intentionally indistinguishable.
+            logger.warning(
+                "Extraction rejected: version_pk=%s not found or not owned by user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load resume version before extraction: version_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to start extraction. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            attempt = services.run_extraction(version)
+        except APIException:
+            # DRF exceptions (throttling, permissions, etc.) keep their status code.
+            logger.warning(
+                "Extraction rejected by DRF exception: version_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            # run_extraction persists parser-level failures as FAILED attempts
+            # and only raises for infrastructure problems (attempt creation,
+            # transaction failure). A raise here means we could not even record
+            # an attempt, so surface a generic 500 rather than a misleading 201.
+            logger.exception(
+                "Unexpected error during extraction: version_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to run extraction. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Extraction attempt created: version_pk=%s attempt_pk=%s "
+            "attempt_number=%s status=%s user=%s",
+            pk,
+            attempt.pk,
+            getattr(attempt, "attempt_number", None),
+            getattr(attempt, "status", None),
+            request.user.email,
+        )
+        return Response(
+            ResumeExtractionSerializer(attempt).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ResumeVersionExtractionsView(APIView):
+    """Attempt history for one of the candidate's versions (traceability)."""
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        operation_id="resume_version_extractions_list",
+        responses={
+            200: ResumeExtractionSerializer(many=True),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(
+                description=(
+                    "Version not found — either the pk does not exist, or it "
+                    "belongs to another candidate. The two cases are "
+                    "intentionally indistinguishable (owner-scoped lookup)."
+                )
+            ),
+            500: OpenApiResponse(
+                description=(
+                    "Version loaded but its extraction history could not be queried or serialized."
+                )
+            ),
+        },
+    )
+    def get(self, request, pk):
+        logger.info(
+            "Extraction history requested: version_pk=%s user=%s",
+            pk,
+            request.user.email,
+        )
+
+        try:
+            version = get_object_or_404(
+                ResumeVersion,
+                pk=pk,
+                resume__candidate_profile__user=self.request.user,
+            )
+        except Http404:
+            logger.warning(
+                "Extraction history rejected: version_pk=%s not found or not owned by user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load resume version before listing extractions: version_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to fetch extraction history. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            extractions = list(version.extractions.all())
+        except Exception:
+            logger.exception(
+                "Failed to load extractions for version_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to fetch extraction history. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            data = ResumeExtractionSerializer(extractions, many=True).data
+        except Exception:
+            logger.exception(
+                "Failed to serialize %d extraction(s) for version_pk=%s user=%s",
+                len(extractions),
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to fetch extraction history. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Extraction history returned: version_pk=%s count=%d user=%s",
+            pk,
+            len(extractions),
+            request.user.email,
+        )
+        return Response(data)
