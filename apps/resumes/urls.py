@@ -7,4 +7,14 @@ app_name = "resumes"
 urlpatterns = [
     path("", views.ResumeView.as_view(), name="resume-master"),
     path("upload/", views.ResumeUploadView.as_view(), name="resume-upload"),
+    path(
+        "versions/<uuid:pk>/extract/",
+        views.ResumeVersionExtractView.as_view(),
+        name="version-extract",
+    ),
+    path(
+        "versions/<uuid:pk>/extractions/",
+        views.ResumeVersionExtractionsView.as_view(),
+        name="version-extractions",
+    ),
 ]

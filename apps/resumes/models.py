@@ -1,6 +1,8 @@
 import uuid
 
 from django.db import models
+from django.db.models import Q
+from django.utils import timezone
 
 
 class Resume(models.Model):
@@ -58,3 +60,51 @@ class ResumeVersion(models.Model):
 
     def __str__(self):
         return f"{self.resume_id} v{self.version_number}"
+
+
+class ExtractionStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    PROCESSING = "processing", "Processing"
+    COMPLETED = "completed", "Completed"
+    FAILED = "failed", "Failed"
+
+
+class ResumeExtraction(models.Model):
+    """Parser attempt against a resume version."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    resume_version = models.ForeignKey(
+        ResumeVersion, on_delete=models.CASCADE, related_name="extractions"
+    )
+    attempt_number = models.IntegerField()
+    extracted_data = models.JSONField(blank=True, null=True)
+    parser_name = models.CharField(max_length=100, blank=True, null=True)
+    parser_version = models.CharField(max_length=50, blank=True, null=True)
+    status = models.CharField(
+        max_length=20,
+        choices=ExtractionStatus.choices,
+        default=ExtractionStatus.PENDING,
+    )
+    error_message = models.TextField(blank=True, null=True)
+    started_at = models.DateTimeField(blank=True, null=True)
+    completed_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "resume_extractions"
+        ordering = ["attempt_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=("resume_version", "attempt_number"),
+                name="uq_resume_extractions_version_attempt",
+            ),
+            # B4: DB-level enforcement of the v3 extraction_status enum.
+            # Django 5.0 uses check=; rename to condition= on the 5.2 LTS move.
+            models.CheckConstraint(
+                check=Q(status__in=ExtractionStatus.values),
+                name="ck_resume_extractions_status",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.resume_version_id} attempt {self.attempt_number}: {self.status}"
