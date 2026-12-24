@@ -12,6 +12,8 @@ from apps.resumes.models import (
     Resume,
     ResumeExtraction,
     ResumeVersion,
+    ReviewStatus,
+    ExtractionReview,
 )
 from shared.validators import (
     UploadValidationError,
@@ -275,3 +277,122 @@ def run_extraction(resume_version):
         result.parser_version,
     )
     return attempt
+
+
+@transaction.atomic
+def get_or_create_review(extraction, user):
+    """Initialize a review draft from a completed extraction."""
+    extraction_pk = getattr(extraction, "pk", None)
+    user_email = _user_email(user)
+
+    logger.info(
+        "Review draft requested: extraction_pk=%s user=%s",
+        extraction_pk,
+        user_email,
+    )
+
+    if extraction.status != ExtractionStatus.COMPLETED:
+        # Expected rejection: caller asked to review a PENDING/PROCESSING/FAILED
+        # extraction. Log the actual status so operators can see which state
+        # tripped it (e.g. a retry against a FAILED attempt, or a race with
+        # extraction finishing).
+        logger.warning(
+            "Review draft rejected: extraction_pk=%s status=%s user=%s",
+            extraction_pk,
+            getattr(extraction, "status", None),
+            user_email,
+        )
+        raise ValueError("Only completed extractions can be reviewed.")
+
+    try:
+        review, created = ExtractionReview.objects.get_or_create(
+            extraction=extraction,
+            defaults={
+                "reviewed_data": extraction.extracted_data,
+                "reviewed_by": user,
+            },
+        )
+    except Exception:
+        logger.exception(
+            "Failed to get or create review: extraction_pk=%s user=%s",
+            extraction_pk,
+            user_email,
+        )
+        raise
+
+    if created:
+        logger.info(
+            "Review draft created: review_pk=%s extraction_pk=%s user=%s",
+            review.pk,
+            extraction_pk,
+            user_email,
+        )
+    else:
+        logger.info(
+            "Existing review draft returned: review_pk=%s extraction_pk=%s status=%s user=%s",
+            review.pk,
+            extraction_pk,
+            getattr(review, "status", None),
+            user_email,
+        )
+
+    return review
+
+
+@transaction.atomic
+def update_review_draft(review, new_data, user):
+    """Update the candidate's editable draft; moves status to in_review."""
+    review_pk = getattr(review, "pk", None)
+    user_email = _user_email(user)
+    previous_status = getattr(review, "status", None)
+
+    logger.info(
+        "Review draft update requested: review_pk=%s status=%s user=%s",
+        review_pk,
+        previous_status,
+        user_email,
+    )
+
+    if review.status in (ReviewStatus.APPROVED, ReviewStatus.REJECTED):
+        # Expected rejection: the draft is finalized and immutable. Log the
+        # terminal status so operators can distinguish "approved" vs
+        # "rejected" when diagnosing client-side retry bugs.
+        logger.warning(
+            "Review draft update rejected: review_pk=%s finalized status=%s user=%s",
+            review_pk,
+            review.status,
+            user_email,
+        )
+        raise ValueError("Cannot edit a finalized review.")
+
+    review.reviewed_data = new_data
+    review.status = ReviewStatus.IN_REVIEW
+    review.reviewed_by = user
+    review.reviewed_at = timezone.now()
+
+    try:
+        review.save(
+            update_fields=[
+                "reviewed_data",
+                "status",
+                "reviewed_by",
+                "reviewed_at",
+                "updated_at",
+            ]
+        )
+    except Exception:
+        logger.exception(
+            "Failed to save review draft update: review_pk=%s user=%s",
+            review_pk,
+            user_email,
+        )
+        raise
+
+    logger.info(
+        "Review draft updated: review_pk=%s status=%s->%s user=%s",
+        review_pk,
+        previous_status,
+        getattr(review, "status", None),
+        user_email,
+    )
+    return review

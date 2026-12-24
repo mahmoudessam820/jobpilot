@@ -2,7 +2,7 @@ import uuid
 
 from django.db import models
 from django.db.models import Q
-from django.utils import timezone
+from django.conf import settings
 
 
 class Resume(models.Model):
@@ -108,3 +108,48 @@ class ResumeExtraction(models.Model):
 
     def __str__(self):
         return f"{self.resume_version_id} attempt {self.attempt_number}: {self.status}"
+
+
+class ReviewStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    IN_REVIEW = "in_review", "In Review"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+
+
+class ExtractionReview(models.Model):
+    """Candidate review of an extraction attempt (extraction_reviews)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    extraction = models.OneToOneField(
+        ResumeExtraction, on_delete=models.CASCADE, related_name="review"
+    )
+    reviewed_data = models.JSONField(blank=True, null=True)
+    status = models.CharField(
+        max_length=20,
+        choices=ReviewStatus.choices,
+        default=ReviewStatus.PENDING,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="extraction_reviews",
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    approved_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "extraction_reviews"
+        constraints = [
+            models.CheckConstraint(
+                check=Q(status__in=ReviewStatus.values),
+                name="ck_extraction_reviews_status",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Review for {self.extraction_id}: {self.status}"

@@ -5,7 +5,12 @@ from typing import Optional
 
 from rest_framework import serializers
 
-from apps.resumes.models import Resume, ResumeVersion, ResumeExtraction
+from apps.resumes.models import (
+    Resume,
+    ResumeVersion,
+    ResumeExtraction,
+    ExtractionReview,
+)
 
 
 class ResumeVersionSerializer(serializers.ModelSerializer):
@@ -57,3 +62,24 @@ class ResumeExtractionSerializer(serializers.ModelSerializer):
             "created_at",
         )
         read_only_fields = fields
+
+
+class ExtractionReviewSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ExtractionReview
+        fields = (
+            "id",
+            "extraction",
+            "reviewed_data",
+            "status",
+            "reviewed_by",
+            "reviewed_at",
+            "approved_at",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
+class ExtractionReviewUpdateSerializer(serializers.Serializer):
+    reviewed_data = serializers.JSONField()
