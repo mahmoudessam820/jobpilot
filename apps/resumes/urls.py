@@ -17,4 +17,9 @@ urlpatterns = [
         views.ResumeVersionExtractionsView.as_view(),
         name="version-extractions",
     ),
+    path(
+        "extractions/<uuid:pk>/review/",
+        views.ExtractionReviewView.as_view(),
+        name="extraction-review",
+    ),
 ]

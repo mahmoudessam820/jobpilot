@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.resumes.models import Resume, ResumeVersion
+from apps.resumes.models import Resume, ResumeVersion, ResumeExtraction
 from apps.candidates.models import CandidateProfile
 from apps.resumes import services
 from apps.resumes.serializers import (
@@ -20,6 +20,8 @@ from apps.resumes.serializers import (
     ResumeSerializer,
     ResumeUploadSerializer,
     ResumeVersionSerializer,
+    ExtractionReviewSerializer,
+    ExtractionReviewUpdateSerializer,
 )
 from shared.validators import UploadValidationError
 
@@ -375,6 +377,275 @@ class ResumeVersionExtractionsView(APIView):
             "Extraction history returned: version_pk=%s count=%d user=%s",
             pk,
             len(extractions),
+            request.user.email,
+        )
+        return Response(data)
+
+
+class ExtractionReviewView(APIView):
+    """Fetch or edit the candidate's review draft for a completed extraction."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get_extraction(self):
+        return get_object_or_404(
+            ResumeExtraction,
+            pk=self.kwargs["pk"],
+            resume_version__resume__candidate_profile__user=self.request.user,
+        )
+
+    @extend_schema(
+        operation_id="extraction_review_retrieve",
+        responses={
+            200: OpenApiResponse(
+                response=ExtractionReviewSerializer,
+                description=(
+                    "The review draft for this extraction. "
+                    "If no review existed yet, one is **created as a DRAFT** as a "
+                    "side effect of this GET (`get_or_create_review`). "
+                    "Inspect `status` before issuing PATCH — only DRAFT reviews "
+                    "are editable."
+                ),
+            ),
+            400: OpenApiResponse(
+                description=(
+                    'Extraction is not in COMPLETED state (body `{"detail": "..."}`). '
+                    "A review cannot be fetched/created for an extraction that "
+                    "has not finished."
+                )
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(
+                description=(
+                    "Extraction not found — either the pk does not exist or it "
+                    "belongs to another candidate. The two cases are "
+                    "intentionally indistinguishable (owner-scoped lookup)."
+                )
+            ),
+            500: OpenApiResponse(description="Review could not be loaded, created, or serialized."),
+        },
+    )
+    def get(self, request, pk):
+        logger.info(
+            "Extraction review fetch requested: extraction_pk=%s user=%s",
+            pk,
+            request.user.email,
+        )
+
+        try:
+            extraction = self.get_extraction()
+        except Http404:
+            # Owner-scoped lookup: 404 covers both "doesn't exist" and
+            # "owned by someone else" — intentionally indistinguishable.
+            logger.warning(
+                "Review fetch rejected: extraction_pk=%s not found or not owned by user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load extraction before review fetch: extraction_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to fetch review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            review = services.get_or_create_review(extraction, request.user)
+        except ValueError as exc:
+            # Expected business rejection: extraction is not COMPLETED.
+            # The request context (GET vs. POST) — the handler is view-level.
+            logger.warning(
+                "Review fetch rejected by service: extraction_pk=%s user=%s reason=%s",
+                pk,
+                request.user.email,
+                exc,
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except APIException:
+            logger.warning(
+                "Review fetch rejected by DRF exception: extraction_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error fetching review: extraction_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to fetch review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            data = ExtractionReviewSerializer(review).data
+        except Exception:
+            logger.exception(
+                "Failed to serialize review: review_pk=%s extraction_pk=%s user=%s",
+                getattr(review, "pk", None),
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to fetch review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Extraction review fetched: review_pk=%s extraction_pk=%s status=%s user=%s",
+            getattr(review, "pk", None),
+            pk,
+            getattr(review, "status", None),
+            request.user.email,
+        )
+        return Response(data)
+
+    @extend_schema(
+        operation_id="extraction_review_partial_update",
+        request=ExtractionReviewUpdateSerializer,
+        responses={
+            200: ExtractionReviewSerializer,
+            400: OpenApiResponse(
+                description=(
+                    "Two possible body shapes: "
+                    "(1) field-keyed validation error from the serializer, e.g. "
+                    '`{"reviewed_data": ["..."]}`; or '
+                    '(2) business rejection as `{"detail": "..."}` when the '
+                    "extraction is not COMPLETED or the review draft is already "
+                    "APPROVED/REJECTED (immutable once decided)."
+                )
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(
+                description=(
+                    "Extraction not found — either the pk does not exist or it "
+                    "belongs to another candidate."
+                )
+            ),
+            500: OpenApiResponse(description="Review could not be updated or serialized."),
+        },
+    )
+    def patch(self, request, pk):
+        logger.info(
+            "Extraction review update requested: extraction_pk=%s user=%s",
+            pk,
+            request.user.email,
+        )
+
+        try:
+            extraction = self.get_extraction()
+        except Http404:
+            logger.warning(
+                "Review update rejected: extraction_pk=%s not found or not owned by user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load extraction before review update: extraction_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to update review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            review = services.get_or_create_review(extraction, request.user)
+        except ValueError as exc:
+            logger.warning(
+                "Review update rejected while resolving draft: extraction_pk=%s user=%s reason=%s",
+                pk,
+                request.user.email,
+                exc,
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except APIException:
+            logger.warning(
+                "Review update rejected by DRF exception while resolving draft: "
+                "extraction_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error resolving review draft: extraction_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to update review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        serializer = ExtractionReviewUpdateSerializer(data=request.data)
+        # Validation errors propagate as 400s — the standard DRF contract.
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            updated = services.update_review_draft(
+                review,
+                serializer.validated_data["reviewed_data"],
+                request.user,
+            )
+        except ValueError as exc:
+            # Expected business rejection: draft is APPROVED or REJECTED.
+            logger.warning(
+                "Review update rejected: review_pk=%s extraction_pk=%s status=%s user=%s reason=%s",
+                getattr(review, "pk", None),
+                pk,
+                getattr(review, "status", None),
+                request.user.email,
+                exc,
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except APIException:
+            logger.warning(
+                "Review update rejected by DRF exception: review_pk=%s user=%s",
+                getattr(review, "pk", None),
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error updating review draft: review_pk=%s extraction_pk=%s user=%s",
+                getattr(review, "pk", None),
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to update review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            data = ExtractionReviewSerializer(updated).data
+        except Exception:
+            logger.exception(
+                "Failed to serialize updated review: review_pk=%s user=%s",
+                getattr(updated, "pk", None),
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to update review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Extraction review updated: review_pk=%s extraction_pk=%s status=%s user=%s",
+            getattr(updated, "pk", None),
+            pk,
+            getattr(updated, "status", None),
             request.user.email,
         )
         return Response(data)
