@@ -85,3 +85,75 @@ class CandidateSkill(models.Model):
 
     def __str__(self):
         return f"{self.candidate_profile.user.email}: {self.skill.name}"
+
+
+class CandidateExperience(models.Model):
+    """Approved work-history entry (v3 candidate_experiences)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate_profile = models.ForeignKey(
+        CandidateProfile, on_delete=models.CASCADE, related_name="experiences"
+    )
+    job_title = models.CharField(max_length=255)
+    company_name = models.CharField(max_length=255)
+    start_date = models.DateField(blank=True, null=True)
+    end_date = models.DateField(blank=True, null=True)
+    is_current = models.BooleanField(default=False)
+    description = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "candidate_experiences"
+        ordering = ["-start_date"]
+
+    def __str__(self):
+        return f"{self.job_title} @ {self.company_name}"
+
+
+class CandidateEducation(models.Model):
+    """Approved education entry (v3 candidate_educations)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate_profile = models.ForeignKey(
+        CandidateProfile, on_delete=models.CASCADE, related_name="educations"
+    )
+    institution = models.CharField(max_length=255)
+    degree = models.CharField(max_length=255, blank=True, null=True)
+    field_of_study = models.CharField(max_length=255, blank=True, null=True)
+    start_date = models.DateField(blank=True, null=True)
+    end_date = models.DateField(blank=True, null=True)
+    is_current = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "candidate_educations"
+        ordering = ["-start_date"]
+
+    def __str__(self):
+        return f"{self.degree or 'Study'} @ {self.institution}"
+
+
+class CandidateCertification(models.Model):
+    """Approved certification entry (v3 candidate_certifications)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    candidate_profile = models.ForeignKey(
+        CandidateProfile, on_delete=models.CASCADE, related_name="certifications"
+    )
+    name = models.CharField(max_length=255)
+    issuing_organization = models.CharField(max_length=255, blank=True, null=True)
+    issue_date = models.DateField(blank=True, null=True)
+    expiry_date = models.DateField(blank=True, null=True)
+    credential_id = models.CharField(max_length=255, blank=True, null=True)
+    credential_url = models.CharField(max_length=500, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "candidate_certifications"
+        ordering = ["name"]
+
+    def __str__(self):
+        return self.name

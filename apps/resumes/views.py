@@ -3,7 +3,7 @@ import logging
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 
-from drf_spectacular.utils import extend_schema, OpenApiResponse
+from drf_spectacular.utils import extend_schema, OpenApiResponse, OpenApiTypes
 
 from rest_framework import status
 from rest_framework.exceptions import APIException
@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from apps.resumes.models import Resume, ResumeVersion, ResumeExtraction
 from apps.candidates.models import CandidateProfile
 from apps.resumes import services
+from apps.resumes.services import ExtractionReview
 from apps.resumes.serializers import (
     ResumeExtractionSerializer,
     ResumeSerializer,
@@ -26,6 +27,11 @@ from apps.resumes.serializers import (
 from shared.validators import UploadValidationError
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Resume View
+# ---------------------------------------------------------------------------
 
 
 class ResumeView(APIView):
@@ -82,6 +88,11 @@ class ResumeView(APIView):
             request.user.email,
         )
         return Response(data)
+
+
+# ---------------------------------------------------------------------------
+# Resume Upload View
+# ---------------------------------------------------------------------------
 
 
 class ResumeUploadView(APIView):
@@ -175,6 +186,11 @@ class ResumeUploadView(APIView):
             ResumeVersionSerializer(version).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+# ---------------------------------------------------------------------------
+# Resume Version Extract View
+# ---------------------------------------------------------------------------
 
 
 class ResumeVersionExtractView(APIView):
@@ -291,6 +307,11 @@ class ResumeVersionExtractView(APIView):
         )
 
 
+# ---------------------------------------------------------------------------
+# Resume Version Extractions View
+# ---------------------------------------------------------------------------
+
+
 class ResumeVersionExtractionsView(APIView):
     """Attempt history for one of the candidate's versions (traceability)."""
 
@@ -380,6 +401,11 @@ class ResumeVersionExtractionsView(APIView):
             request.user.email,
         )
         return Response(data)
+
+
+# ---------------------------------------------------------------------------
+# Extraction Review View
+# ---------------------------------------------------------------------------
 
 
 class ExtractionReviewView(APIView):
@@ -649,3 +675,131 @@ class ExtractionReviewView(APIView):
             request.user.email,
         )
         return Response(data)
+
+
+# ---------------------------------------------------------------------------
+# Review Approve View
+# ---------------------------------------------------------------------------
+
+
+class ReviewApproveView(APIView):
+    """Approve a review: applies the draft and promotes the version in one transaction."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get_review(self):
+        return get_object_or_404(
+            ExtractionReview,
+            pk=self.kwargs["pk"],
+            extraction__resume_version__resume__candidate_profile__user=self.request.user,
+        )
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def post(self, request, pk):
+        logger.info(
+            "Review approval requested: review_pk=%s user=%s",
+            pk,
+            request.user.email,
+        )
+
+        try:
+            review = self.get_review()
+        except Http404:
+            # Owner-scoped lookup: 404 covers both "doesn't exist" and
+            # "owned by someone else" — intentionally indistinguishable.
+            logger.warning(
+                "Review approval rejected: review_pk=%s not found or not owned by user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load review before approval: review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to approve review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            review = services.approve_review(review, request.user)
+        except services.DraftValidationError as exc:
+            # Field-level validation failures on the draft; the service already
+            # logged review_pk + errors. Add the request-side context.
+            logger.warning(
+                "Review approval rejected: draft validation failed review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response({"draft": exc.errors}, status=status.HTTP_400_BAD_REQUEST)
+        except ValueError as exc:
+            # Business-rule rejections: already-finalized review, extraction
+            # not completed, etc. The service logged the specific status.
+            logger.warning(
+                "Review approval rejected: review_pk=%s user=%s reason=%s",
+                pk,
+                request.user.email,
+                exc,
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except APIException:
+            # DRF exceptions from the service layer (e.g. Throttled) keep
+            # their status code instead of becoming a 500.
+            logger.warning(
+                "Review approval rejected by DRF exception: review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            # approve_review touches multiple rows in one transaction; a raise
+            # here means the transaction rolled back. The service already
+            # logged the traceback, so we only convert to a clean 500 body.
+            logger.exception(
+                "Unexpected error approving review: review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to approve review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            payload = {
+                "review": ExtractionReviewSerializer(review).data,
+                "current_version_id": (review.extraction.resume_version.resume.current_version_id),
+            }
+        except Exception:
+            # If this fails, the approval has ALREADY been committed — the
+            # client gets a 500 even though the state moved. Log everything
+            # needed to reconcile: review/version IDs and the acting user.
+            logger.exception(
+                "Approval committed but response serialization failed: "
+                "review_pk=%s version_pk=%s user=%s",
+                pk,
+                getattr(review.extraction.resume_version, "pk", None),
+                request.user.email,
+            )
+            return Response(
+                {
+                    "detail": (
+                        "Review was approved, but the response could not be "
+                        "built. Please refresh to see the current state."
+                    )
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Review approved: review_pk=%s version_pk=%s resume_pk=%s status=%s user=%s",
+            pk,
+            getattr(review.extraction.resume_version, "pk", None),
+            getattr(review.extraction.resume_version.resume, "pk", None),
+            getattr(review, "status", None),
+            request.user.email,
+        )
+        return Response(payload, status=status.HTTP_200_OK)

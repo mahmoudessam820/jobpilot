@@ -7,6 +7,8 @@ from django.utils import timezone
 
 from apps.resumes import storage
 from apps.resumes.parsers import extract_resume_text, ExtractionError
+from apps.candidates.serializers import ApprovalDraftSerializer
+from apps.candidates.services import apply_approved_data
 from apps.resumes.models import (
     ExtractionStatus,
     Resume,
@@ -393,6 +395,161 @@ def update_review_draft(review, new_data, user):
         review_pk,
         previous_status,
         getattr(review, "status", None),
+        user_email,
+    )
+    return review
+
+
+class DraftValidationError(ValueError):
+    """Raised when reviewed_data fails the approval contract; carries details."""
+
+    def __init__(self, errors):
+        super().__init__("Reviewed draft failed validation.")
+        self.errors = errors
+
+
+@transaction.atomic
+def approve_review(review, user):
+    """Approve a review: apply the draft and promote the version atomically."""
+    review_pk = getattr(review, "pk", None)
+    user_email = getattr(user, "email", None)
+    previous_status = getattr(review, "status", None)
+
+    logger.info(
+        "Review approval requested: review_pk=%s status=%s user=%s",
+        review_pk,
+        previous_status,
+        user_email,
+    )
+
+    if review.status not in (ReviewStatus.PENDING, ReviewStatus.IN_REVIEW):
+        # Expected rejection: the review is already in a terminal state.
+        # Log the actual status so an operator can tell APPROVED vs. REJECTED
+        # (a common symptom of a stale client or double-submit).
+        logger.warning(
+            "Review approval rejected: review_pk=%s already finalized status=%s user=%s",
+            review_pk,
+            review.status,
+            user_email,
+        )
+        raise ValueError("Review is already finalized.")
+
+    # Resolve the extraction once and reuse it; also surface a broken FK as
+    # a logged failure rather than an uncaught ORM error.
+    try:
+        extraction = review.extraction
+        extraction_status = extraction.status
+    except Exception:
+        logger.exception(
+            "Failed to load extraction for review: review_pk=%s user=%s",
+            review_pk,
+            user_email,
+        )
+        raise
+
+    if extraction_status != ExtractionStatus.COMPLETED:
+        logger.warning(
+            "Review approval rejected: review_pk=%s extraction status=%s not COMPLETED user=%s",
+            review_pk,
+            extraction_status,
+            user_email,
+        )
+        raise ValueError("Only completed extractions can be approved.")
+
+    try:
+        draft_serializer = ApprovalDraftSerializer(data=review.reviewed_data or {})
+        is_valid = draft_serializer.is_valid()
+    except Exception:
+        # A broken custom validator or unexpected serializer bug: log with
+        # traceback before propagating so callers still get their error.
+        logger.exception(
+            "Unexpected error while validating approval draft: review_pk=%s user=%s",
+            review_pk,
+            user_email,
+        )
+        raise
+
+    if not is_valid:
+        # Log field-level errors — these are diagnostic (field names,
+        # validation codes), not the reviewed_data itself (candidate PII).
+        # If any custom validator echoes user content in its message, that
+        # validator should be audited separately.
+        logger.warning(
+            "Review approval rejected: review_pk=%s draft validation failed errors=%s user=%s",
+            review_pk,
+            draft_serializer.errors,
+            user_email,
+        )
+        raise DraftValidationError(draft_serializer.errors)
+
+    try:
+        version = extraction.resume_version
+    except Exception:
+        logger.exception(
+            "Failed to resolve resume version for review: review_pk=%s user=%s",
+            review_pk,
+            user_email,
+        )
+        raise
+
+    try:
+        apply_approved_data(version.resume.candidate_profile, draft_serializer.validated_data)
+    except Exception:
+        # apply_approved_data may touch multiple related models; the enclosing
+        # @transaction.atomic guarantees full rollback on failure.
+        logger.exception(
+            "Failed to apply approved draft data: review_pk=%s version_pk=%s user=%s",
+            review_pk,
+            getattr(version, "pk", None),
+            user_email,
+        )
+        raise
+
+    review.status = ReviewStatus.APPROVED
+    review.approved_at = timezone.now()
+    review.reviewed_by = user
+
+    try:
+        review.save(update_fields=["status", "approved_at", "reviewed_by", "updated_at"])
+    except Exception:
+        logger.exception(
+            "Failed to persist review approval: review_pk=%s user=%s",
+            review_pk,
+            user_email,
+        )
+        raise
+
+    try:
+        resume = version.resume
+    except Exception:
+        logger.exception(
+            "Failed to load master resume for promotion: review_pk=%s version_pk=%s user=%s",
+            review_pk,
+            getattr(version, "pk", None),
+            user_email,
+        )
+        raise
+
+    try:
+        resume.current_version = version
+        resume.save(update_fields=["current_version", "updated_at"])
+    except Exception:
+        logger.exception(
+            "Failed to promote version to current: review_pk=%s version_pk=%s resume_pk=%s user=%s",
+            review_pk,
+            getattr(version, "pk", None),
+            getattr(resume, "pk", None),
+            user_email,
+        )
+        raise
+
+    logger.info(
+        "Review approved: review_pk=%s version_pk=%s resume_pk=%s status=%s->%s user=%s",
+        review_pk,
+        getattr(version, "pk", None),
+        getattr(resume, "pk", None),
+        previous_status,
+        review.status,
         user_email,
     )
     return review
