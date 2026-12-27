@@ -19,7 +19,15 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.candidates.models import CandidateProfile, CandidateSkill, Skill, JobPreference
+from apps.candidates.models import (
+    CandidateProfile,
+    CandidateSkill,
+    Skill,
+    JobPreference,
+    CandidateExperience,
+    CandidateEducation,
+    CandidateCertification,
+)
 from apps.candidates.serializers import (
     CandidateProfileSerializer,
     CandidateSkillCreateSerializer,
@@ -27,11 +35,19 @@ from apps.candidates.serializers import (
     CandidateSkillUpdateSerializer,
     SkillSerializer,
     JobPreferenceSerializer,
+    CandidateExperienceSerializer,
+    CandidateEducationSerializer,
+    CandidateCertificationSerializer,
 )
 from shared.permissions import IsOwner
 
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Profile
+# ---------------------------------------------------------------------------
 
 
 class ProfileView(APIView):
@@ -102,6 +118,11 @@ class ProfileView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+# ---------------------------------------------------------------------------
+# Skill catalogue and candidate skill associations
+# ---------------------------------------------------------------------------
+
+
 @extend_schema_view(
     get=extend_schema(
         summary="Search the shared skill catalogue",
@@ -142,6 +163,11 @@ class SkillCatalogView(generics.ListAPIView):
             result_count,
         )
         return response
+
+
+# ---------------------------------------------------------------------------
+# Candidate skill associations
+# ---------------------------------------------------------------------------
 
 
 @extend_schema_view(
@@ -220,6 +246,11 @@ class CandidateSkillListView(generics.ListCreateAPIView):
             request.user.pk,
         )
         return Response(CandidateSkillSerializer(instance).data, status=status.HTTP_201_CREATED)
+
+
+# ---------------------------------------------------------------------------
+# Candidate skill association detail (retrieve/update/delete)
+# ---------------------------------------------------------------------------
 
 
 @extend_schema_view(
@@ -313,6 +344,11 @@ class CandidateSkillDetailView(generics.RetrieveUpdateDestroyAPIView):
             self.request.user.pk,
         )
         instance.delete()
+
+
+# ---------------------------------------------------------------------------
+# Preferences
+# ---------------------------------------------------------------------------
 
 
 class PreferencesView(APIView):
@@ -445,3 +481,645 @@ class PreferencesView(APIView):
     )
     def put(self, request):
         return self.patch(request)
+
+
+# ---------------------------------------------------------------------------
+# Experience
+# ---------------------------------------------------------------------------
+
+
+@extend_schema_view(
+    get=extend_schema(
+        summary="List the candidate's experience entries",
+        responses={200: CandidateExperienceSerializer(many=True)},
+    ),
+    post=extend_schema(
+        summary="Create an experience entry for the candidate",
+        request=CandidateExperienceSerializer,
+        responses={201: CandidateExperienceSerializer},
+    ),
+)
+class ExperienceListView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = CandidateExperienceSerializer
+
+    def get_queryset(self):
+        try:
+            profile = get_object_or_404(CandidateProfile, user=self.request.user)
+        except Http404:
+            logger.warning(
+                "Experience list requested without a candidate profile: user_id=%s",
+                self.request.user.pk,
+            )
+            raise
+        return CandidateExperience.objects.filter(candidate_profile=profile)
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if isinstance(response.data, list):
+            result_count = len(response.data)
+        else:  # paginated response
+            result_count = response.data.get("count")
+        logger.debug(
+            "Experience list: user_id=%s count=%s",
+            request.user.pk,
+            result_count,
+        )
+        return response
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning(
+                "Experience creation rejected: user_id=%s invalid_fields=%s",
+                request.user.pk,
+                list(serializer.errors.keys()),
+            )
+            raise
+
+        try:
+            profile = get_object_or_404(CandidateProfile, user=request.user)
+        except Http404:
+            logger.warning(
+                "Experience creation rejected: no candidate profile for user_id=%s",
+                request.user.pk,
+            )
+            raise
+
+        try:
+            instance = serializer.save(candidate_profile=profile)
+        except IntegrityError:
+            logger.warning(
+                "Experience creation conflict (IntegrityError): user_id=%s",
+                request.user.pk,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "An experience entry with this data already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except APIException:
+            logger.warning(
+                "Experience creation rejected by DRF exception: user_id=%s",
+                request.user.pk,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error creating experience for user_id=%s",
+                request.user.pk,
+            )
+            return Response(
+                {"detail": "Unable to create experience. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Experience created: id=%s candidate_profile_id=%s user_id=%s",
+            instance.pk,
+            instance.candidate_profile_id,
+            request.user.pk,
+        )
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        summary="Retrieve an experience entry",
+        responses={200: CandidateExperienceSerializer},
+    ),
+    put=extend_schema(
+        summary="Replace an experience entry",
+        request=CandidateExperienceSerializer,
+        responses={200: CandidateExperienceSerializer},
+    ),
+    patch=extend_schema(
+        summary="Partially update an experience entry",
+        request=CandidateExperienceSerializer,
+        responses={200: CandidateExperienceSerializer},
+    ),
+    delete=extend_schema(
+        summary="Delete an experience entry",
+        responses={204: OpenApiResponse(description="Experience entry deleted.")},
+    ),
+)
+class ExperienceDetailView(generics.RetrieveUpdateDestroyAPIView):
+    permission_classes = [IsAuthenticated, IsOwner]
+    serializer_class = CandidateExperienceSerializer
+
+    def get_queryset(self):
+        return CandidateExperience.objects.filter(candidate_profile__user=self.request.user)
+
+    def get_object(self):
+        try:
+            return super().get_object()
+        except Http404:
+            # Queryset is user-scoped, so a 404 is either a stale link or a
+            # swapped-ID probe. Log at WARNING and let DRF return 404.
+            logger.warning(
+                "Experience not found or not owned: pk=%s user_id=%s",
+                self.kwargs.get("pk"),
+                self.request.user.pk,
+            )
+            raise
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        logger.debug(
+            "Experience retrieved: id=%s user_id=%s",
+            instance.pk,
+            request.user.pk,
+        )
+        return Response(self.get_serializer(instance).data)
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning(
+                "Experience update rejected: id=%s user_id=%s invalid_fields=%s",
+                instance.pk,
+                request.user.pk,
+                list(serializer.errors.keys()),
+            )
+            raise
+
+        try:
+            serializer.save()
+        except IntegrityError:
+            logger.warning(
+                "Experience update conflict (IntegrityError): id=%s user_id=%s",
+                instance.pk,
+                request.user.pk,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "An experience entry with this data already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except APIException:
+            logger.warning(
+                "Experience update rejected by DRF exception: id=%s user_id=%s",
+                instance.pk,
+                request.user.pk,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error updating experience id=%s for user_id=%s",
+                instance.pk,
+                request.user.pk,
+            )
+            return Response(
+                {"detail": "Unable to update experience. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Experience updated: id=%s user_id=%s updated_fields=%s",
+            instance.pk,
+            request.user.pk,
+            list(serializer.validated_data.keys()),
+        )
+        return Response(serializer.data)
+
+    def perform_destroy(self, instance):
+        # Log before deletion so the IDs are still readable if delete fails.
+        logger.info(
+            "Experience deleted: id=%s candidate_profile_id=%s user_id=%s",
+            instance.pk,
+            instance.candidate_profile_id,
+            self.request.user.pk,
+        )
+        instance.delete()
+
+
+# ---------------------------------------------------------------------------
+# Education
+# ---------------------------------------------------------------------------
+
+
+@extend_schema_view(
+    get=extend_schema(
+        summary="List the candidate's education entries",
+        responses={200: CandidateEducationSerializer(many=True)},
+    ),
+    post=extend_schema(
+        summary="Create an education entry for the candidate",
+        request=CandidateEducationSerializer,
+        responses={201: CandidateEducationSerializer},
+    ),
+)
+class EducationListView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = CandidateEducationSerializer
+
+    def get_queryset(self):
+        try:
+            profile = get_object_or_404(CandidateProfile, user=self.request.user)
+        except Http404:
+            logger.warning(
+                "Education list requested without a candidate profile: user_id=%s",
+                self.request.user.pk,
+            )
+            raise
+        return CandidateEducation.objects.filter(candidate_profile=profile)
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if isinstance(response.data, list):
+            result_count = len(response.data)
+        else:
+            result_count = response.data.get("count")
+        logger.debug(
+            "Education list: user_id=%s count=%s",
+            request.user.pk,
+            result_count,
+        )
+        return response
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning(
+                "Education creation rejected: user_id=%s invalid_fields=%s",
+                request.user.pk,
+                list(serializer.errors.keys()),
+            )
+            raise
+
+        try:
+            profile = get_object_or_404(CandidateProfile, user=request.user)
+        except Http404:
+            logger.warning(
+                "Education creation rejected: no candidate profile for user_id=%s",
+                request.user.pk,
+            )
+            raise
+
+        try:
+            instance = serializer.save(candidate_profile=profile)
+        except IntegrityError:
+            logger.warning(
+                "Education creation conflict (IntegrityError): user_id=%s",
+                request.user.pk,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "An education entry with this data already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except APIException:
+            logger.warning(
+                "Education creation rejected by DRF exception: user_id=%s",
+                request.user.pk,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error creating education for user_id=%s",
+                request.user.pk,
+            )
+            return Response(
+                {"detail": "Unable to create education. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Education created: id=%s candidate_profile_id=%s user_id=%s",
+            instance.pk,
+            instance.candidate_profile_id,
+            request.user.pk,
+        )
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        summary="Retrieve an education entry",
+        responses={200: CandidateEducationSerializer},
+    ),
+    put=extend_schema(
+        summary="Replace an education entry",
+        request=CandidateEducationSerializer,
+        responses={200: CandidateEducationSerializer},
+    ),
+    patch=extend_schema(
+        summary="Partially update an education entry",
+        request=CandidateEducationSerializer,
+        responses={200: CandidateEducationSerializer},
+    ),
+    delete=extend_schema(
+        summary="Delete an education entry",
+        responses={204: OpenApiResponse(description="Education entry deleted.")},
+    ),
+)
+class EducationDetailView(generics.RetrieveUpdateDestroyAPIView):
+    permission_classes = [IsAuthenticated, IsOwner]
+    serializer_class = CandidateEducationSerializer
+
+    def get_queryset(self):
+        return CandidateEducation.objects.filter(candidate_profile__user=self.request.user)
+
+    def get_object(self):
+        try:
+            return super().get_object()
+        except Http404:
+            logger.warning(
+                "Education not found or not owned: pk=%s user_id=%s",
+                self.kwargs.get("pk"),
+                self.request.user.pk,
+            )
+            raise
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        logger.debug(
+            "Education retrieved: id=%s user_id=%s",
+            instance.pk,
+            request.user.pk,
+        )
+        return Response(self.get_serializer(instance).data)
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning(
+                "Education update rejected: id=%s user_id=%s invalid_fields=%s",
+                instance.pk,
+                request.user.pk,
+                list(serializer.errors.keys()),
+            )
+            raise
+
+        try:
+            serializer.save()
+        except IntegrityError:
+            logger.warning(
+                "Education update conflict (IntegrityError): id=%s user_id=%s",
+                instance.pk,
+                request.user.pk,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "An education entry with this data already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except APIException:
+            logger.warning(
+                "Education update rejected by DRF exception: id=%s user_id=%s",
+                instance.pk,
+                request.user.pk,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error updating education id=%s for user_id=%s",
+                instance.pk,
+                request.user.pk,
+            )
+            return Response(
+                {"detail": "Unable to update education. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Education updated: id=%s user_id=%s updated_fields=%s",
+            instance.pk,
+            request.user.pk,
+            list(serializer.validated_data.keys()),
+        )
+        return Response(serializer.data)
+
+    def perform_destroy(self, instance):
+        logger.info(
+            "Education deleted: id=%s candidate_profile_id=%s user_id=%s",
+            instance.pk,
+            instance.candidate_profile_id,
+            self.request.user.pk,
+        )
+        instance.delete()
+
+
+# ---------------------------------------------------------------------------
+# Certification
+# ---------------------------------------------------------------------------
+
+
+@extend_schema_view(
+    get=extend_schema(
+        summary="List the candidate's certifications",
+        responses={200: CandidateCertificationSerializer(many=True)},
+    ),
+    post=extend_schema(
+        summary="Create a certification for the candidate",
+        request=CandidateCertificationSerializer,
+        responses={201: CandidateCertificationSerializer},
+    ),
+)
+class CertificationListView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = CandidateCertificationSerializer
+
+    def get_queryset(self):
+        try:
+            profile = get_object_or_404(CandidateProfile, user=self.request.user)
+        except Http404:
+            logger.warning(
+                "Certification list requested without a candidate profile: user_id=%s",
+                self.request.user.pk,
+            )
+            raise
+        return CandidateCertification.objects.filter(candidate_profile=profile)
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        if isinstance(response.data, list):
+            result_count = len(response.data)
+        else:
+            result_count = response.data.get("count")
+        logger.debug(
+            "Certification list: user_id=%s count=%s",
+            request.user.pk,
+            result_count,
+        )
+        return response
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning(
+                "Certification creation rejected: user_id=%s invalid_fields=%s",
+                request.user.pk,
+                list(serializer.errors.keys()),
+            )
+            raise
+
+        try:
+            profile = get_object_or_404(CandidateProfile, user=request.user)
+        except Http404:
+            logger.warning(
+                "Certification creation rejected: no candidate profile for user_id=%s",
+                request.user.pk,
+            )
+            raise
+
+        try:
+            instance = serializer.save(candidate_profile=profile)
+        except IntegrityError:
+            logger.warning(
+                "Certification creation conflict (IntegrityError): user_id=%s",
+                request.user.pk,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "A certification with this data already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except APIException:
+            logger.warning(
+                "Certification creation rejected by DRF exception: user_id=%s",
+                request.user.pk,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error creating certification for user_id=%s",
+                request.user.pk,
+            )
+            return Response(
+                {"detail": "Unable to create certification. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Certification created: id=%s candidate_profile_id=%s user_id=%s",
+            instance.pk,
+            instance.candidate_profile_id,
+            request.user.pk,
+        )
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        summary="Retrieve a certification",
+        responses={200: CandidateCertificationSerializer},
+    ),
+    put=extend_schema(
+        summary="Replace a certification",
+        request=CandidateCertificationSerializer,
+        responses={200: CandidateCertificationSerializer},
+    ),
+    patch=extend_schema(
+        summary="Partially update a certification",
+        request=CandidateCertificationSerializer,
+        responses={200: CandidateCertificationSerializer},
+    ),
+    delete=extend_schema(
+        summary="Delete a certification",
+        responses={204: OpenApiResponse(description="Certification deleted.")},
+    ),
+)
+class CertificationDetailView(generics.RetrieveUpdateDestroyAPIView):
+    permission_classes = [IsAuthenticated, IsOwner]
+    serializer_class = CandidateCertificationSerializer
+
+    def get_queryset(self):
+        return CandidateCertification.objects.filter(candidate_profile__user=self.request.user)
+
+    def get_object(self):
+        try:
+            return super().get_object()
+        except Http404:
+            logger.warning(
+                "Certification not found or not owned: pk=%s user_id=%s",
+                self.kwargs.get("pk"),
+                self.request.user.pk,
+            )
+            raise
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        logger.debug(
+            "Certification retrieved: id=%s user_id=%s",
+            instance.pk,
+            request.user.pk,
+        )
+        return Response(self.get_serializer(instance).data)
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning(
+                "Certification update rejected: id=%s user_id=%s invalid_fields=%s",
+                instance.pk,
+                request.user.pk,
+                list(serializer.errors.keys()),
+            )
+            raise
+
+        try:
+            serializer.save()
+        except IntegrityError:
+            logger.warning(
+                "Certification update conflict (IntegrityError): id=%s user_id=%s",
+                instance.pk,
+                request.user.pk,
+                exc_info=True,
+            )
+            return Response(
+                {"detail": "A certification with this data already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except APIException:
+            logger.warning(
+                "Certification update rejected by DRF exception: id=%s user_id=%s",
+                instance.pk,
+                request.user.pk,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Unexpected error updating certification id=%s for user_id=%s",
+                instance.pk,
+                request.user.pk,
+            )
+            return Response(
+                {"detail": "Unable to update certification. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Certification updated: id=%s user_id=%s updated_fields=%s",
+            instance.pk,
+            request.user.pk,
+            list(serializer.validated_data.keys()),
+        )
+        return Response(serializer.data)
+
+    def perform_destroy(self, instance):
+        logger.info(
+            "Certification deleted: id=%s candidate_profile_id=%s user_id=%s",
+            instance.pk,
+            instance.candidate_profile_id,
+            self.request.user.pk,
+        )
+        instance.delete()
