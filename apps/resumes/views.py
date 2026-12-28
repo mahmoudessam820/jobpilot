@@ -694,7 +694,58 @@ class ReviewApproveView(APIView):
             extraction__resume_version__resume__candidate_profile__user=self.request.user,
         )
 
-    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    @extend_schema(
+        operation_id="review_approve",
+        # No request body — the action is entirely identified by the URL pk.
+        request=None,
+        responses={
+            200: OpenApiResponse(
+                description=(
+                    "Review approved: the draft was applied and the version "
+                    "promoted atomically (one transaction). `current_version_id` "
+                    "in the response is the **newly promoted** version — it "
+                    "equals `review.extraction.resume_version.pk` and is "
+                    "non-null on success."
+                ),
+            ),
+            400: OpenApiResponse(
+                description=(
+                    "Two distinct body shapes: "
+                    '(1) **Draft validation failure** — `{"draft": <errors>}` '
+                    "where `<errors>` is the service's `DraftValidationError.errors` "
+                    "(field-level validation on the review draft; render next to "
+                    "the offending fields); or "
+                    '(2) **Business-rule rejection** — `{"detail": "..."}` '
+                    "(already-finalised review, extraction not completed, etc.)."
+                )
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(
+                description=(
+                    "Review not found — either the pk does not exist or it "
+                    "belongs to another candidate. The two cases are "
+                    "intentionally indistinguishable (owner-scoped lookup)."
+                )
+            ),
+            429: OpenApiResponse(
+                description=(
+                    "Throttled by the service layer — DRF `APIException` is "
+                    "re-raised with its original status (e.g. `Throttled`)."
+                )
+            ),
+            500: OpenApiResponse(
+                description=(
+                    "Two branches, **opposite retry semantics**: "
+                    "(1) the transaction **rolled back** — nothing was applied, "
+                    "safe to retry; "
+                    "(2) **the approve was already committed** (draft applied "
+                    "AND version promoted) and only the response serialization "
+                    "failed — do **not** retry; refresh to see the current "
+                    "state, because a retry hits the already-finalised 400."
+                )
+            ),
+        },
+    )
     def post(self, request, pk):
         logger.info(
             "Review approval requested: review_pk=%s user=%s",
@@ -796,6 +847,172 @@ class ReviewApproveView(APIView):
 
         logger.info(
             "Review approved: review_pk=%s version_pk=%s resume_pk=%s status=%s user=%s",
+            pk,
+            getattr(review.extraction.resume_version, "pk", None),
+            getattr(review.extraction.resume_version.resume, "pk", None),
+            getattr(review, "status", None),
+            request.user.email,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# Review Reject View
+# ---------------------------------------------------------------------------
+
+
+class ReviewRejectView(APIView):
+    """Reject a review: keeps the previous current version and applies nothing."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get_review(self):
+        return get_object_or_404(
+            ExtractionReview,
+            pk=self.kwargs["pk"],
+            extraction__resume_version__resume__candidate_profile__user=self.request.user,
+        )
+
+    @extend_schema(
+        operation_id="review_reject",
+        request=None,
+        responses={
+            200: OpenApiResponse(
+                description=(
+                    "Review was rejected. The `current_version_id` in the "
+                    "response is the resume's **previous** current version — "
+                    "rejection applies nothing, so it may be `null` if no "
+                    "version was ever promoted."
+                ),
+            ),
+            400: OpenApiResponse(
+                description=(
+                    "Business rejection: the review is already finalised "
+                    "(APPROVED or REJECTED) and cannot be rejected again. "
+                    'Body: `{"detail": "..."}`.'
+                )
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            404: OpenApiResponse(
+                description=(
+                    "Review not found — either the pk does not exist or it "
+                    "belongs to another candidate. The two cases are "
+                    "intentionally indistinguishable (owner-scoped lookup)."
+                )
+            ),
+            429: OpenApiResponse(
+                description=(
+                    "Throttled by the service layer (DRF `APIException` is "
+                    "re-raised with its original status)."
+                )
+            ),
+            500: OpenApiResponse(
+                description=(
+                    "Two branches return 500 and they **must not be treated "
+                    "alike**: "
+                    "(1) the reject failed and rolled back — safe to retry; "
+                    "(2) **the reject was already committed and only the "
+                    "response serialization failed** — do **not** retry, "
+                    "refresh the resource instead. Retrying case (2) will hit "
+                    "the already-finalised 400 path."
+                )
+            ),
+        },
+    )
+    def post(self, request, pk):
+        logger.info(
+            "Review rejection requested: review_pk=%s user=%s",
+            pk,
+            request.user.email,
+        )
+
+        try:
+            review = self.get_review()
+        except Http404:
+            # Owner-scoped lookup: 404 covers both "doesn't exist" and
+            # "owned by someone else" — intentionally indistinguishable.
+            logger.warning(
+                "Review rejection rejected: review_pk=%s not found or not owned by user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to load review before rejection: review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to reject review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            review = services.reject_review(review, request.user)
+        except ValueError as exc:
+            # Business-rule rejection: already-finalized review. The service
+            # logged the specific status; this line adds request-side context.
+            logger.warning(
+                "Review rejection rejected: review_pk=%s user=%s reason=%s",
+                pk,
+                request.user.email,
+                exc,
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except APIException:
+            # DRF exceptions from the service layer (e.g. Throttled) keep
+            # their status code instead of becoming a 500.
+            logger.warning(
+                "Review rejection rejected by DRF exception: review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            raise
+        except Exception:
+            # reject_review is a single-row transaction; a raise here means
+            # it rolled back. The service already logged the traceback, so we
+            # only convert to a clean 500 body.
+            logger.exception(
+                "Unexpected error rejecting review: review_pk=%s user=%s",
+                pk,
+                request.user.email,
+            )
+            return Response(
+                {"detail": "Unable to reject review. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        try:
+            payload = {
+                "review": ExtractionReviewSerializer(review).data,
+                "current_version_id": (review.extraction.resume_version.resume.current_version_id),
+            }
+        except Exception:
+            # By this point the rejection has ALREADY been committed. A plain
+            # 500 would mislead the client into thinking the reject failed
+            # (and possibly retrying — hitting the "already finalized" path).
+            # Log everything needed to reconcile and tell the client the
+            # state has moved.
+            logger.exception(
+                "Rejection committed but response serialization failed: "
+                "review_pk=%s version_pk=%s user=%s",
+                pk,
+                getattr(review.extraction.resume_version, "pk", None),
+                request.user.email,
+            )
+            return Response(
+                {
+                    "detail": (
+                        "Review was rejected, but the response could not be "
+                        "built. Please refresh to see the current state."
+                    )
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        logger.info(
+            "Review rejected: review_pk=%s version_pk=%s resume_pk=%s status=%s user=%s",
             pk,
             getattr(review.extraction.resume_version, "pk", None),
             getattr(review.extraction.resume_version.resume, "pk", None),
