@@ -31,6 +31,11 @@ def _user_email(candidate_profile):
     return getattr(getattr(candidate_profile, "user", None), "email", None)
 
 
+# ---------------------------------------------------------------------------
+# Upload resume version
+# ---------------------------------------------------------------------------
+
+
 @transaction.atomic
 def upload_resume_version(candidate_profile, upload):
     """Validate, store privately, and append an immutable version.
@@ -161,6 +166,11 @@ def upload_resume_version(candidate_profile, upload):
     return resume, version
 
 
+# ---------------------------------------------------------------------------
+# Run extraction
+# ---------------------------------------------------------------------------
+
+
 @transaction.atomic
 def run_extraction(resume_version):
     """Create a new extraction attempt and run the parser synchronously.
@@ -281,6 +291,11 @@ def run_extraction(resume_version):
     return attempt
 
 
+# ---------------------------------------------------------------------------
+# Get or create review
+# ---------------------------------------------------------------------------
+
+
 @transaction.atomic
 def get_or_create_review(extraction, user):
     """Initialize a review draft from a completed extraction."""
@@ -341,6 +356,11 @@ def get_or_create_review(extraction, user):
     return review
 
 
+# ---------------------------------------------------------------------------
+# Update review draft
+# ---------------------------------------------------------------------------
+
+
 @transaction.atomic
 def update_review_draft(review, new_data, user):
     """Update the candidate's editable draft; moves status to in_review."""
@@ -398,6 +418,11 @@ def update_review_draft(review, new_data, user):
         user_email,
     )
     return review
+
+
+# ---------------------------------------------------------------------------
+# Approve review
+# ---------------------------------------------------------------------------
 
 
 class DraftValidationError(ValueError):
@@ -548,6 +573,64 @@ def approve_review(review, user):
         review_pk,
         getattr(version, "pk", None),
         getattr(resume, "pk", None),
+        previous_status,
+        review.status,
+        user_email,
+    )
+    return review
+
+
+# ---------------------------------------------------------------------------
+# Reject review
+# ---------------------------------------------------------------------------
+
+
+@transaction.atomic
+def reject_review(review, user):
+    """Reject a review: applies nothing and never promotes a version."""
+    review_pk = getattr(review, "pk", None)
+    user_email = getattr(user, "email", None)
+    previous_status = getattr(review, "status", None)
+
+    logger.info(
+        "Review rejection requested: review_pk=%s status=%s user=%s",
+        review_pk,
+        previous_status,
+        user_email,
+    )
+
+    if review.status not in (ReviewStatus.PENDING, ReviewStatus.IN_REVIEW):
+        # Expected rejection: the review is already in a terminal state.
+        # Log the actual status so an operator can tell APPROVED vs. REJECTED
+        # — a stale client or double-submit is the usual cause.
+        logger.warning(
+            "Review rejection rejected: review_pk=%s already finalized status=%s user=%s",
+            review_pk,
+            review.status,
+            user_email,
+        )
+        raise ValueError("Review is already finalized.")
+
+    review.status = ReviewStatus.REJECTED
+    review.reviewed_at = timezone.now()
+    review.reviewed_by = user
+
+    try:
+        review.save(update_fields=["status", "reviewed_at", "reviewed_by", "updated_at"])
+    except Exception:
+        # The enclosing @transaction.atomic rolls back on re-raise; log with a
+        # traceback so the failure is diagnosable even though the caller only
+        # sees the propagated exception.
+        logger.exception(
+            "Failed to persist review rejection: review_pk=%s user=%s",
+            review_pk,
+            user_email,
+        )
+        raise
+
+    logger.info(
+        "Review rejected: review_pk=%s status=%s->%s user=%s",
+        review_pk,
         previous_status,
         review.status,
         user_email,

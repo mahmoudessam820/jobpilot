@@ -23,4 +23,5 @@ urlpatterns = [
         name="extraction-review",
     ),
     path("reviews/<uuid:pk>/approve/", views.ReviewApproveView.as_view(), name="review-approve"),
+    path("reviews/<uuid:pk>/reject/", views.ReviewRejectView.as_view(), name="review-reject"),
 ]
