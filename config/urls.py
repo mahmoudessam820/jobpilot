@@ -1,8 +1,12 @@
 from django.contrib import admin
 from django.urls import include, path
+
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
+from debug_toolbar.toolbar import debug_toolbar_urls
+
 from shared.utils.health import health
+
 
 urlpatterns = [
     # Health check
@@ -18,4 +22,4 @@ urlpatterns = [
     path("api/candidates/", include("apps.candidates.urls", namespace="candidates")),
     # Resumes
     path("api/resumes/", include("apps.resumes.urls")),
-]
+] + debug_toolbar_urls()

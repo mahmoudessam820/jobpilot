@@ -18,6 +18,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework.authtoken",
     "drf_spectacular",
+    "debug_toolbar",
     # JobPilot modular apps
     "apps.accounts",
     "apps.candidates",
@@ -40,6 +41,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "debug_toolbar.middleware.DebugToolbarMiddleware",  # debug_toolbar
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -92,6 +94,10 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# Internal IPS for debug toolbar
+INTERNAL_IPS = [
+    "127.0.0.1",
+]
 
 # DJANGO REST FRAMEWORK & OPENAPI SETTINGS
 
