@@ -13,7 +13,8 @@ urlpatterns = [
     path("health/", health, name="health"),
     # Admin
     path("admin/", admin.site.urls),
-    path("api/admin/", include("apps.job_sources.urls")),
+    # Job sources
+    path("api/", include("apps.job_sources.urls")),
     # API Documentation
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
